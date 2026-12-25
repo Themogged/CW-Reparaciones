@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-import mimetypes
-import logging
-import json
 import hashlib
+import json
+import logging
 import secrets
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 from django.contrib.admin.views.decorators import staff_member_required
 from django.conf import settings as django_settings
-from django.core.exceptions import PermissionDenied
+from django.core.exceptions import PermissionDenied, RequestDataTooBig, TooManyFilesSent
 from django.core.mail import send_mail
 from django.db.models import Prefetch, Q
 from django.http import FileResponse, Http404, HttpRequest, HttpResponse
@@ -22,11 +21,13 @@ from django.views.decorators.debug import sensitive_post_parameters
 
 from .forms import ServiceRequestForm
 from .models import (
+    AuditEvent,
     BrandVideo,
     CustomerReview,
     CoverageZone,
     FAQItem,
     PortfolioProject,
+    PortfolioVideo,
     Service,
     ServiceCategory,
     ServiceRequest,
@@ -35,7 +36,16 @@ from .models import (
     UserProfile,
 )
 from .business.exports import build_service_order_pdf, resolve_export_path
-from .rate_limits import consume_service_request_limit
+from .rate_limits import consume_service_request_limit, get_remote_address
+
+
+ALLOWED_ATTACHMENT_CONTENT_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".mp4": "video/mp4",
+}
 
 
 TRACKING_FIELDS = (
@@ -50,10 +60,16 @@ logger = logging.getLogger(__name__)
 
 
 def _public_projects():
+    published_videos = PortfolioVideo.objects.filter(
+        is_published=True,
+        authorization_status=PortfolioVideo.AuthorizationStatus.AUTHORIZED,
+    )
     return PortfolioProject.objects.filter(
         is_published=True,
         authorization_status=PortfolioProject.AuthorizationStatus.AUTHORIZED,
-    ).select_related("service").prefetch_related("videos")
+    ).select_related("service").prefetch_related(
+        Prefetch("videos", queryset=published_videos, to_attr="prefetched_published_videos")
+    )
 
 
 def _public_zones():
@@ -221,17 +237,21 @@ def service_detail(request: HttpRequest, slug: str) -> HttpResponse:
 
 @require_safe
 def service_category(request: HttpRequest, slug: str) -> HttpResponse:
-    if not SiteSettings.load().feature_services:
+    site_settings = SiteSettings.load()
+    if not site_settings.feature_services:
         raise Http404("El catálogo de servicios no está habilitado.")
-    category = get_object_or_404(_active_categories(), slug=slug)
+    categories = list(_active_categories())
+    category = next((item for item in categories if item.slug == slug), None)
+    if category is None:
+        raise Http404("Categoría no encontrada.")
     return render(
         request,
         "website/service_category.html",
         {
             "category": category,
             "services": _active_services().filter(category=category),
-            "service_categories": _active_categories(),
-            "contextual_whatsapp_url": SiteSettings.load().whatsapp_url_for(
+            "service_categories": categories,
+            "contextual_whatsapp_url": site_settings.whatsapp_url_for(
                 "Hola, necesito consultar un servicio técnico para un equipo industrial."
                 if category.slug == "industriales" else
                 "Hola, quisiera consultar un servicio técnico para un equipo del hogar."
@@ -419,12 +439,36 @@ def submit_request(request: HttpRequest) -> HttpResponse:
         response["X-Robots-Tag"] = "noindex, nofollow"
         return response
 
+    try:
+        post_data = request.POST
+        files_data = request.FILES
+    except TooManyFilesSent:
+        logger.warning("Solicitud rechazada por exceso de archivos adjuntos.")
+        response = HttpResponse(
+            "Solo se permite un archivo adjunto por solicitud.",
+            status=400,
+            content_type="text/plain; charset=utf-8",
+        )
+        response["Cache-Control"] = "private, no-store"
+        response["X-Robots-Tag"] = "noindex, nofollow"
+        return response
+    except RequestDataTooBig:
+        logger.warning("Solicitud rechazada por superar el tamaño máximo permitido.")
+        response = HttpResponse(
+            "El archivo supera el tamaño máximo permitido.",
+            status=413,
+            content_type="text/plain; charset=utf-8",
+        )
+        response["Cache-Control"] = "private, no-store"
+        response["X-Robots-Tag"] = "noindex, nofollow"
+        return response
+
     # El honeypot recibe una respuesta indistinguible, pero también consume el
     # límite para impedir que se use como endpoint de carga ilimitada.
-    if request.POST.get("website"):
+    if post_data.get("website"):
         return redirect("website:request_success")
 
-    form = ServiceRequestForm(request.POST, request.FILES)
+    form = ServiceRequestForm(post_data, files_data)
     if not settings_object.feature_services:
         form.fields["service"].queryset = Service.objects.none()
     if not form.is_valid():
@@ -433,10 +477,9 @@ def submit_request(request: HttpRequest) -> HttpResponse:
             "website/request_service.html",
             {
                 "request_form": form,
-                "services": (
-                    _active_services()
-                    if settings_object.feature_services
-                    else Service.objects.none()
+                "contextual_whatsapp_url": settings_object.whatsapp_url_for(
+                    "Hola, estoy completando una solicitud en la página de CW Reparaciones "
+                    "y quisiera consultar por WhatsApp."
                 ),
             },
             status=400,
@@ -574,11 +617,29 @@ def request_attachment_download(
         raise Http404("La solicitud no tiene un archivo adjunto.")
 
     extension = Path(service_request.diagnostic_media.name).suffix.lower()
-    content_type = mimetypes.types_map.get(extension, "application/octet-stream")
+    content_type = ALLOWED_ATTACHMENT_CONTENT_TYPES.get(
+        extension, "application/octet-stream"
+    )
     try:
         file_handle = service_request.diagnostic_media.open("rb")
     except (FileNotFoundError, OSError) as exc:
         raise Http404("El archivo adjunto no está disponible.") from exc
+
+    ip_address = get_remote_address(request)
+    audit_kwargs = {
+        "actor": request.user,
+        "action": AuditEvent.Action.EXPORT,
+        "object_type": "website.servicerequest.attachment",
+        "object_id": str(service_request.pk),
+        "object_repr": service_request.ticket_number or str(service_request.pk),
+        "changes": {"download": "attachment", "extension": extension},
+        "ip_address": None if ip_address == "unknown" else ip_address,
+        "user_agent": request.META.get("HTTP_USER_AGENT", "")[:500],
+    }
+    request_id = getattr(request, "cw_request_id", None)
+    if request_id is not None:
+        audit_kwargs["request_id"] = request_id
+    AuditEvent.objects.create(**audit_kwargs)
 
     response = FileResponse(
         file_handle,
@@ -625,6 +686,21 @@ def export_download(request: HttpRequest, token) -> FileResponse:
         file_handle.close()
         raise Http404("La integridad del archivo no pudo verificarse.")
     file_handle.seek(0)
+    ip_address = get_remote_address(request)
+    audit_kwargs = {
+        "actor": request.user,
+        "action": AuditEvent.Action.EXPORT,
+        "object_type": "website.exportrecord",
+        "object_id": str(export.pk),
+        "object_repr": export.original_filename[:255],
+        "changes": {"download": True, "format": export.file_format},
+        "ip_address": None if ip_address == "unknown" else ip_address,
+        "user_agent": request.META.get("HTTP_USER_AGENT", "")[:500],
+    }
+    request_id = getattr(request, "cw_request_id", None)
+    if request_id is not None:
+        audit_kwargs["request_id"] = request_id
+    AuditEvent.objects.create(**audit_kwargs)
     response = FileResponse(file_handle, as_attachment=True, filename=export.original_filename)
     response["Cache-Control"] = "private, no-store, max-age=0"
     response["Pragma"] = "no-cache"

@@ -4,6 +4,7 @@ from django import forms
 from django.utils import timezone
 
 from .models import Service, ServiceRequest
+from .validators import MAX_IMAGE_SIZE, MAX_VIDEO_SIZE, sanitize_image_metadata
 
 
 class ServiceRequestForm(forms.ModelForm):
@@ -120,8 +121,8 @@ class ServiceRequestForm(forms.ModelForm):
             "diagnostic_media": forms.ClearableFileInput(
                 attrs={
                     "accept": "image/jpeg,image/png,image/webp,video/mp4",
-                    "data-max-image-bytes": "8388608",
-                    "data-max-video-bytes": "20971520",
+                    "data-max-image-bytes": str(MAX_IMAGE_SIZE),
+                    "data-max-video-bytes": str(MAX_VIDEO_SIZE),
                 }
             ),
             "source": forms.HiddenInput(),
@@ -196,6 +197,17 @@ class ServiceRequestForm(forms.ModelForm):
 
     def clean_frequency(self):
         return self.cleaned_data.get("frequency") or ServiceRequest.Frequency.UNKNOWN
+
+    def clean_diagnostic_media(self):
+        uploaded = self.cleaned_data.get("diagnostic_media")
+        if not uploaded:
+            return uploaded
+        try:
+            return sanitize_image_metadata(uploaded)
+        except Exception as exc:
+            raise forms.ValidationError(
+                "No se pudo procesar la imagen de forma segura."
+            ) from exc
 
     def clean_website(self) -> str:
         value = self.cleaned_data.get("website", "")

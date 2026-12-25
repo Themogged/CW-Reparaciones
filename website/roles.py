@@ -63,14 +63,26 @@ def provision_role_groups() -> None:
     )
 
     admin_permissions = website_permissions.exclude(
-        codename__in=("restore_backuprecord",)
+        codename__in=(
+            "restore_backuprecord",
+            "add_userprofile",
+            "change_userprofile",
+            "delete_userprofile",
+        )
     )
     groups["admin"].permissions.add(*admin_permissions)
     groups["admin"].permissions.add(
         *Permission.objects.filter(
             content_type__app_label="auth",
-            content_type__model__in=("user", "group"),
-            codename__regex=r"^(add|change|view)_",
+            content_type__model="user",
+            codename__in=("add_user", "change_user", "view_user"),
+        )
+    )
+    groups["admin"].permissions.add(
+        *Permission.objects.filter(
+            content_type__app_label="auth",
+            content_type__model="group",
+            codename="view_group",
         )
     )
 

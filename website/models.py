@@ -8,7 +8,7 @@ from urllib.parse import quote, urlencode
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
-from django.db import models, transaction
+from django.db import connection, models, transaction
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.text import slugify
@@ -53,6 +53,8 @@ def normalize_contact_value(value: str) -> str:
     if "@" in normalized:
         return "".join(normalized.split())
     digits = "".join(character for character in normalized if character.isdigit())
+    if len(digits) == 14 and digits.startswith("0057"):
+        return digits[4:]
     if len(digits) == 12 and digits.startswith("57"):
         return digits[2:]
     return digits
@@ -390,6 +392,22 @@ class Service(models.Model):
         return ()
 
     @property
+    def resolved_icon_key(self) -> str:
+        if self.icon_key:
+            return self.icon_key
+        mapping = {
+            "lavadoras": "washer",
+            "lavadoras-industriales": "washer",
+            "neveras": "fridge",
+            "estufas-induccion": "cooktop",
+            "lavavajillas": "dishwasher",
+            "aires-acondicionados": "aircon",
+            "abanicos": "fan",
+            "hornos-industriales": "oven",
+        }
+        return mapping.get(self.slug, "tool")
+
+    @property
     def verified_brands(self):
         return Brand.objects.filter(
             service_links__service=self,
@@ -509,6 +527,9 @@ class PortfolioProject(models.Model):
 
     @property
     def published_videos(self):
+        prefetched = getattr(self, "prefetched_published_videos", None)
+        if prefetched is not None:
+            return prefetched
         return self.videos.filter(is_published=True, authorization_status="authorized")
 
     @property
@@ -927,13 +948,22 @@ class ServiceRequest(models.Model):
 
     def save(self, *args, **kwargs) -> None:
         creating = self._state.adding
+        update_fields = kwargs.get("update_fields")
+        track_status = creating or update_fields is None or "status" in update_fields
+        track_version = (
+            not creating
+            and not getattr(self, "_skip_version_bump", False)
+            and (update_fields is None or "version" in update_fields)
+        )
+        actor = getattr(self, "_audit_actor", None)
         previous_status = None
-        if not creating:
+        if not creating and track_status:
             previous_status = type(self).objects.filter(pk=self.pk).values_list("status", flat=True).first()
+        if track_version:
             self.version += 1
-        if not self.ticket_number:
+        if not self.ticket_number and (update_fields is None or "ticket_number" in update_fields):
             self.ticket_number = TicketSequence.allocate(timezone.localdate().year)
-        if self.customer_id is None:
+        if self.customer_id is None and (update_fields is None or "customer" in update_fields or "customer_id" in update_fields):
             self.customer = Customer.resolve(
                 name=self.name,
                 phone=self.phone,
@@ -943,24 +973,27 @@ class ServiceRequest(models.Model):
                 sector=self.sector,
                 address=self.address,
             )
-        if self.privacy_accepted and self.consented_at is None:
+        if self.privacy_accepted and self.consented_at is None and (update_fields is None or "consented_at" in update_fields):
             self.consented_at = timezone.now()
-        if self.status == self.Status.COMPLETED and self.completed_at is None:
-            self.completed_at = timezone.now()
-        if self.status != self.Status.COMPLETED:
-            self.completed_at = None
+        if track_status:
+            if self.status == self.Status.COMPLETED and self.completed_at is None:
+                self.completed_at = timezone.now()
+            if self.status != self.Status.COMPLETED:
+                self.completed_at = None
         super().save(*args, **kwargs)
         if creating:
             ServiceRequestEvent.objects.create(
                 service_request=self,
                 event_type=ServiceRequestEvent.EventType.CREATED,
+                actor=actor,
                 description="Solicitud registrada.",
                 metadata={"status": self.status},
             )
-        elif previous_status and previous_status != self.status:
+        elif track_status and previous_status and previous_status != self.status:
             ServiceRequestEvent.objects.create(
                 service_request=self,
                 event_type=ServiceRequestEvent.EventType.STATUS_CHANGED,
+                actor=actor,
                 description=f"Estado actualizado de {previous_status} a {self.status}.",
                 metadata={"from": previous_status, "to": self.status},
             )
@@ -989,10 +1022,22 @@ class TicketSequence(models.Model):
     @classmethod
     def allocate(cls, year: int) -> str:
         with transaction.atomic():
-            sequence, _ = cls.objects.select_for_update().get_or_create(year=year)
-            value = sequence.next_value
-            sequence.next_value = value + 1
-            sequence.save(update_fields=("next_value", "updated_at"))
+            if connection.vendor in ("sqlite", "postgresql"):
+                cls.objects.get_or_create(year=year, defaults={"next_value": 1})
+                table = connection.ops.quote_name(cls._meta.db_table)
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        f"UPDATE {table} SET next_value = next_value + 1, "
+                        "updated_at = CURRENT_TIMESTAMP "
+                        "WHERE year = %s RETURNING next_value - 1",
+                        [year],
+                    )
+                    value = cursor.fetchone()[0]
+            else:
+                sequence, _ = cls.objects.select_for_update().get_or_create(year=year)
+                value = sequence.next_value
+                sequence.next_value = value + 1
+                sequence.save(update_fields=("next_value", "updated_at"))
         return f"CW-{year}-{value:06d}"
 
 
@@ -1032,19 +1077,27 @@ class Customer(models.Model):
     @classmethod
     def resolve(cls, **data) -> "Customer":
         candidates = models.Q()
-        has_identifier = False
-        for field in ("phone", "whatsapp", "email"):
-            value = normalize_contact_value(data.get(field, ""))
-            if value:
-                has_identifier = True
-                candidates |= models.Q(**{f"normalized_{field}": value})
-        matches = list(cls.objects.filter(candidates, is_deleted=False)[:2]) if has_identifier else []
-        if len(matches) == 1:
-            return matches[0]
-        if len(matches) > 1:
-            cls.objects.filter(pk__in=[item.pk for item in matches]).update(duplicate_review_required=True)
-        allowed = {"name", "phone", "whatsapp", "email", "municipality", "sector", "address"}
-        return cls.objects.create(**{key: value for key, value in data.items() if key in allowed})
+        phone_values = {
+            normalize_contact_value(data.get(field, ""))
+            for field in ("phone", "whatsapp")
+        }
+        phone_values.discard("")
+        email_value = normalize_contact_value(data.get("email", ""))
+        has_identifier = bool(phone_values or email_value)
+        if phone_values:
+            candidates |= models.Q(normalized_phone__in=phone_values)
+            candidates |= models.Q(normalized_whatsapp__in=phone_values)
+        if email_value:
+            candidates |= models.Q(normalized_email=email_value)
+
+        with transaction.atomic():
+            matches = list(cls.objects.filter(candidates, is_deleted=False)[:2]) if has_identifier else []
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                cls.objects.filter(pk__in=[item.pk for item in matches]).update(duplicate_review_required=True)
+            allowed = {"name", "phone", "whatsapp", "email", "municipality", "sector", "address"}
+            return cls.objects.create(**{key: value for key, value in data.items() if key in allowed})
 
 
 class CustomerEquipment(models.Model):
@@ -1141,7 +1194,17 @@ class SavedFilter(models.Model):
         verbose_name_plural = "filtros guardados"
 
 
+class ImmutableAuditQuerySet(models.QuerySet):
+    def update(self, **kwargs):
+        raise ValidationError("Los eventos de auditoría son inmutables.")
+
+    def delete(self):
+        raise ValidationError("Los eventos de auditoría no se pueden eliminar.")
+
+
 class AuditEvent(models.Model):
+    objects = ImmutableAuditQuerySet.as_manager()
+
     class Action(models.TextChoices):
         CREATE = "create", "Creación"
         UPDATE = "update", "Actualización"

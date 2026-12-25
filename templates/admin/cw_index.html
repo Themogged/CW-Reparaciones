@@ -50,8 +50,8 @@
       <dl class="cw-mini-stats">
         <div><dt>Sin técnico</dt><dd>{{ dashboard.unassigned }}</dd></div>
         <div><dt>Programadas</dt><dd>{{ dashboard.scheduled }}</dd></div>
-        <div><dt>Clientes</dt><dd>{{ dashboard.customers }}</dd></div>
-        <div><dt>Exportaciones listas</dt><dd>{{ dashboard.exports_ready }}</dd></div>
+        {% if dashboard.customers is not None %}<div><dt>Clientes</dt><dd>{{ dashboard.customers }}</dd></div>{% endif %}
+        {% if dashboard.exports_ready is not None %}<div><dt>Exportaciones listas</dt><dd>{{ dashboard.exports_ready }}</dd></div>{% endif %}
       </dl>
       {% if dashboard.notifications %}
         <ul class="cw-notifications">{% for notice in dashboard.notifications %}<li>{{ notice }}</li>{% endfor %}</ul>
@@ -62,7 +62,9 @@
   <div class="cw-health" data-ok="{{ dashboard.database_ok|yesno:'true,false' }}">
     <span class="cw-health__dot"></span>
     <strong>Base de datos: {{ dashboard.database_status }}</strong>
-    <span>Último respaldo: {% if dashboard.latest_backup %}{{ dashboard.latest_backup.created_at|date:"d/m/Y H:i" }}{% else %}aún no registrado{% endif %}</span>
+    {% if dashboard.can_view_backups %}
+      <span>Último respaldo: {% if dashboard.latest_backup %}{{ dashboard.latest_backup.created_at|date:"d/m/Y H:i" }}{% else %}aún no registrado{% endif %}</span>
+    {% endif %}
   </div>
 </section>
 

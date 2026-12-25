@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import copy
 import csv
+import functools
 import hashlib
 import io
 import json
+import os
 from datetime import timedelta
 from pathlib import Path
 from typing import Iterable
+from xml.sax.saxutils import escape
 
 from django.conf import settings
-from django.db.models import QuerySet
+from django.db.models import Count, Q, QuerySet
 from django.utils import timezone
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -22,7 +26,6 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
 from reportlab.pdfgen import canvas
 from reportlab.platypus import (
-    PageBreak,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
@@ -34,12 +37,10 @@ from svglib.svglib import svg2rlg
 from website.models import AuditEvent, ExportRecord, ServiceRequest, SiteSettings
 
 
-CW_BLUE = colors.HexColor("#0754A6")
 DEEP_BLUE = colors.HexColor("#063B78")
 CW_ORANGE = colors.HexColor("#F5A000")
-CW_GOLD = colors.HexColor("#FDBA18")
 BACKGROUND = colors.HexColor("#F7F9FC")
-TEXT = colors.HexColor("#152033")
+FORMULA_STARTERS = ("=", "+", "-", "@", "\t", "\r", "\n")
 
 EXPORT_COLUMNS = (
     ("ticket_number", "Ticket"),
@@ -61,9 +62,26 @@ EXPORT_COLUMNS = (
 
 def csv_safe(value) -> str:
     text = "" if value is None else str(value)
-    if text.startswith(("=", "+", "-", "@")):
+    stripped = text.lstrip(" \t\r\n")
+    if text.startswith(FORMULA_STARTERS) or stripped.startswith(("=", "+", "-", "@")):
         return f"'{text}"
     return text
+
+
+def _xlsx_safe(value):
+    if isinstance(value, str):
+        return csv_safe(value)
+    return value
+
+
+def _pdf_text(value) -> str:
+    """Escapa texto no confiable antes de pasarlo al parser XML de ReportLab."""
+    return escape("" if value is None else str(value)).replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br/>")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_logo_drawing(logo_path: str):
+    return svg2rlg(logo_path)
 
 
 def _display_value(item: ServiceRequest, field: str):
@@ -132,7 +150,13 @@ def build_xlsx(rows: list[list], generated_by: str) -> bytes:
     headers = [label for _field, label in EXPORT_COLUMNS]
     sheet.append(headers)
     for row in rows:
-        sheet.append(row)
+        sanitized = [_xlsx_safe(value) for value in row]
+        sheet.append(sanitized)
+        current_row = sheet.max_row
+        for col_index, value in enumerate(sanitized, 1):
+            if isinstance(value, str):
+                cell = sheet.cell(row=current_row, column=col_index)
+                cell.data_type = "s"
     for cell in sheet[1]:
         cell.fill = PatternFill("solid", fgColor="063B78")
         cell.font = Font(color="FFFFFF", bold=True)
@@ -190,15 +214,29 @@ class CWBrandedPDFTemplate:
 
     def _logo(self):
         logo_path = Path(settings.BASE_DIR) / "static" / "website" / "images" / "cw-logo.svg"
-        drawing = svg2rlg(str(logo_path))
-        if drawing is None:
+        cached = _load_logo_drawing(str(logo_path))
+        if cached is None:
             return None
+        drawing = copy.deepcopy(cached)
         max_width, max_height = 47 * mm, 16 * mm
         factor = min(max_width / drawing.width, max_height / drawing.height)
         drawing.scale(factor, factor)
         drawing.width *= factor
         drawing.height *= factor
         return drawing
+
+    def _footer_text(self) -> str:
+        site = SiteSettings.load()
+        parts = [site.brand_name or "CW Reparaciones"]
+        if site.tagline:
+            parts.append(site.tagline)
+        if site.phone:
+            parts.append(site.phone)
+        if site.instagram:
+            handle = site.instagram.rstrip("/").rsplit("/", 1)[-1]
+            if handle:
+                parts.append(f"@{handle.lstrip('@')}")
+        return " - ".join(parts)
 
     def _on_page(self, canv, doc) -> None:
         width, height = self.pagesize
@@ -226,7 +264,7 @@ class CWBrandedPDFTemplate:
             canv.drawString(14 * mm, 10 * mm, "USO INTERNO")
         canv.setFillColor(colors.HexColor("#5C667A"))
         canv.setFont("Helvetica", 8)
-        canv.drawCentredString(width / 2, 10 * mm, "CW Reparaciones - Servicios Técnicos - +57 317 504 0053 - @cwreparaciones")
+        canv.drawCentredString(width / 2, 10 * mm, self._footer_text())
         canv.restoreState()
 
     def build(self, story: list) -> bytes:
@@ -266,21 +304,28 @@ def _pdf_table(data: list[list], widths=None) -> Table:
     return table
 
 
-def build_report_pdf(rows: list[list], generated_by: str) -> bytes:
+def build_report_pdf(rows: list[list], generated_by: str, *, metrics: dict[str, int] | None = None) -> bytes:
     template = CWBrandedPDFTemplate(
         title="Reporte de solicitudes",
         subject="Reporte operativo de solicitudes de servicio",
         internal=True,
         landscape_mode=True,
     )
-    total = len(rows)
-    completed = sum(1 for row in rows if row[11] == "Finalizada")
-    scheduled = sum(1 for row in rows if row[11] == "Programada")
-    pending = total - completed
+    if metrics is not None:
+        total = metrics.get("total", len(rows))
+        completed = metrics.get("completed", 0)
+        scheduled = metrics.get("scheduled", 0)
+    else:
+        total = len(rows)
+        completed_label = ServiceRequest.Status.COMPLETED.label
+        scheduled_label = ServiceRequest.Status.SCHEDULED.label
+        completed = sum(1 for row in rows if row[11] == completed_label)
+        scheduled = sum(1 for row in rows if row[11] == scheduled_label)
+    pending = max(0, total - completed)
     story = [
         Paragraph("REPORTE DE SOLICITUDES", template.styles["CWTitle"]),
         Paragraph(
-            f"Generado el {timezone.localtime():%d/%m/%Y %H:%M} - Generado por {generated_by}",
+            f"Generado el {timezone.localtime():%d/%m/%Y %H:%M} - Generado por {_pdf_text(generated_by)}",
             template.styles["BodyText"],
         ),
         Spacer(1, 6 * mm),
@@ -317,18 +362,27 @@ def build_service_order_pdf(service_request: ServiceRequest, *, internal: bool) 
         _pdf_table([["Campo", "Información", "Campo", "Información"], *details], widths=[30 * mm, 55 * mm, 30 * mm, 55 * mm]),
         Spacer(1, 7 * mm),
         Paragraph("Problema reportado", template.styles["CWSection"]),
-        Paragraph(service_request.description or service_request.issue, template.styles["BodyText"]),
+        Paragraph(_pdf_text(service_request.description or service_request.issue), template.styles["BodyText"]),
     ]
     if internal:
         story.extend([
             Paragraph("Información operativa", template.styles["CWSection"]),
-            Paragraph(service_request.technical_notes or "Sin notas técnicas.", template.styles["BodyText"]),
-            Paragraph(service_request.internal_notes or "Sin notas internas.", template.styles["BodyText"]),
+            Paragraph(_pdf_text(service_request.technical_notes or "Sin notas técnicas."), template.styles["BodyText"]),
+            Paragraph(_pdf_text(service_request.internal_notes or "Sin notas internas."), template.styles["BodyText"]),
         ])
     return template.build(story)
 
 
-def create_service_request_export(*, user, queryset: QuerySet[ServiceRequest], file_format: str, parameters: dict | None = None) -> ExportRecord:
+def create_service_request_export(
+    *,
+    user,
+    queryset: QuerySet[ServiceRequest],
+    file_format: str,
+    parameters: dict | None = None,
+    ip_address: str | None = None,
+    user_agent: str = "",
+    request_id=None,
+) -> ExportRecord:
     if file_format not in ExportRecord.Format.values:
         raise ValueError("Formato de exportación no permitido.")
     expires_at = timezone.now() + timedelta(hours=settings.WEBSITE_EXPORT_RETENTION_HOURS)
@@ -338,13 +392,21 @@ def create_service_request_export(*, user, queryset: QuerySet[ServiceRequest], f
         parameters=parameters or {},
         expires_at=expires_at,
     )
+    temporary: Path | None = None
     try:
         rows = service_request_rows(queryset)
         username = user.get_full_name() or user.get_username()
+        metrics = None
+        if file_format == ExportRecord.Format.PDF:
+            metrics = queryset.aggregate(
+                total=Count("pk"),
+                completed=Count("pk", filter=Q(status=ServiceRequest.Status.COMPLETED)),
+                scheduled=Count("pk", filter=Q(status=ServiceRequest.Status.SCHEDULED)),
+            )
         builders = {
             ExportRecord.Format.CSV: lambda: build_csv(rows),
             ExportRecord.Format.XLSX: lambda: build_xlsx(rows, username),
-            ExportRecord.Format.PDF: lambda: build_report_pdf(rows, username),
+            ExportRecord.Format.PDF: lambda: build_report_pdf(rows, username, metrics=metrics),
             ExportRecord.Format.JSON: lambda: build_json(rows),
         }
         content = builders[file_format]()
@@ -355,10 +417,15 @@ def create_service_request_export(*, user, queryset: QuerySet[ServiceRequest], f
         target = (root / relative).resolve()
         if root not in target.parents:
             raise ValueError("Ruta de exportación no segura.")
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = target.with_suffix(target.suffix + ".tmp")
         temporary.write_bytes(content)
+        try:
+            os.chmod(temporary, 0o600)
+        except OSError:
+            pass
         temporary.replace(target)
+        temporary = None
         record.status = ExportRecord.Status.READY
         record.relative_path = relative.as_posix()
         record.original_filename = filename
@@ -366,16 +433,23 @@ def create_service_request_export(*, user, queryset: QuerySet[ServiceRequest], f
         record.size_bytes = len(content)
         record.sha256 = hashlib.sha256(content).hexdigest()
         record.save(update_fields=("status", "relative_path", "original_filename", "row_count", "size_bytes", "sha256"))
-        AuditEvent.objects.create(
-            actor=user,
-            action=AuditEvent.Action.EXPORT,
-            object_type="website.exportrecord",
-            object_id=str(record.pk),
-            object_repr=filename,
-            changes={"format": file_format, "rows": len(rows), "parameters": parameters or {}},
-        )
+        audit_kwargs = {
+            "actor": user,
+            "action": AuditEvent.Action.EXPORT,
+            "object_type": "website.exportrecord",
+            "object_id": str(record.pk),
+            "object_repr": filename,
+            "changes": {"format": file_format, "rows": len(rows), "parameters": parameters or {}},
+            "ip_address": ip_address,
+            "user_agent": (user_agent or "")[:500],
+        }
+        if request_id is not None:
+            audit_kwargs["request_id"] = request_id
+        AuditEvent.objects.create(**audit_kwargs)
         return record
     except Exception as exc:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
         record.status = ExportRecord.Status.FAILED
         record.error_message = str(exc)[:500]
         record.save(update_fields=("status", "error_message"))
@@ -384,7 +458,12 @@ def create_service_request_export(*, user, queryset: QuerySet[ServiceRequest], f
 
 def resolve_export_path(record: ExportRecord) -> Path:
     root = Path(settings.PRIVATE_EXPORT_ROOT).resolve()
-    target = (root / record.relative_path).resolve()
-    if not record.relative_path or root not in target.parents:
+    if not record.relative_path:
+        raise ValueError("Ruta de exportación no segura.")
+    raw_target = root / record.relative_path
+    if raw_target.is_symlink():
+        raise ValueError("Ruta de exportación no segura.")
+    target = raw_target.resolve()
+    if root not in target.parents:
         raise ValueError("Ruta de exportación no segura.")
     return target

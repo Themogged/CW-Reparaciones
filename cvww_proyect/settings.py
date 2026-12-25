@@ -82,7 +82,7 @@ if not DEBUG and "*" in ALLOWED_HOSTS:
     raise ImproperlyConfigured("DJANGO_ALLOWED_HOSTS no puede contener '*' en producción.")
 
 ADMIN_URL = os.getenv("DJANGO_ADMIN_URL", "admin/").strip().strip("/")
-if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_/-]{0,95}", ADMIN_URL or ""):
+if not ADMIN_URL or len(ADMIN_URL) > 96 or not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", ADMIN_URL):
     raise ImproperlyConfigured("DJANGO_ADMIN_URL contiene caracteres no permitidos.")
 ADMIN_URL = f"{ADMIN_URL}/"
 
@@ -139,6 +139,10 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": Path(os.getenv("DJANGO_DATABASE_PATH", BASE_DIR / "db.sqlite3")),
+        "OPTIONS": {
+            "timeout": 20,
+            "transaction_mode": "IMMEDIATE",
+        },
     }
 }
 

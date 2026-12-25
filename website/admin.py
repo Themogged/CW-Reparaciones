@@ -1,14 +1,18 @@
+from urllib.parse import quote
+
 from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth import get_user_model
 from django.contrib.auth.admin import UserAdmin
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db.models import Count
+from django.db import transaction
+from django.db.models import Count, F
 from django.http import HttpResponseRedirect
 from django.urls import NoReverseMatch, reverse
 from django.utils.html import format_html
 
 from .business.exports import create_service_request_export
+from .rate_limits import get_remote_address
 from .models import (
     AuditEvent,
     BackupRecord,
@@ -46,7 +50,34 @@ admin.site.index_template = "admin/cw_index.html"
 
 
 def _request_ip(request):
-    return request.META.get("REMOTE_ADDR") or None
+    address = get_remote_address(request)
+    return None if not address or address == "unknown" else address
+
+
+def _is_owner_or_superuser(user) -> bool:
+    if not user or not user.is_authenticated:
+        return False
+    if user.is_superuser:
+        return True
+    profile = getattr(user, "cw_profile", None)
+    return bool(profile and profile.role == UserProfile.Role.OWNER)
+
+
+def _create_audit_event(request, *, action, object_type, object_id="", object_repr="", changes=None):
+    audit_kwargs = {
+        "actor": request.user if getattr(request, "user", None) and request.user.is_authenticated else None,
+        "action": action,
+        "object_type": object_type,
+        "object_id": str(object_id)[:120],
+        "object_repr": str(object_repr)[:255],
+        "changes": changes or {},
+        "ip_address": _request_ip(request),
+        "user_agent": request.META.get("HTTP_USER_AGENT", "")[:500],
+    }
+    request_id = getattr(request, "cw_request_id", None)
+    if request_id is not None:
+        audit_kwargs["request_id"] = request_id
+    return AuditEvent.objects.create(**audit_kwargs)
 
 
 class AuditAdminMixin:
@@ -54,31 +85,43 @@ class AuditAdminMixin:
 
     def save_model(self, request, obj, form, change):
         super().save_model(request, obj, form, change)
-        AuditEvent.objects.create(
-            actor=request.user,
+        _create_audit_event(
+            request,
             action=AuditEvent.Action.UPDATE if change else AuditEvent.Action.CREATE,
             object_type=obj._meta.label_lower,
             object_id=str(obj.pk),
-            object_repr=str(obj)[:255],
+            object_repr=str(obj),
             changes={"fields": list(form.changed_data)},
-            ip_address=_request_ip(request),
-            user_agent=request.META.get("HTTP_USER_AGENT", "")[:500],
         )
 
     def delete_model(self, request, obj):
         object_type = obj._meta.label_lower
         object_id = str(obj.pk)
-        object_repr = str(obj)[:255]
+        object_repr = str(obj)
         super().delete_model(request, obj)
-        AuditEvent.objects.create(
-            actor=request.user,
+        _create_audit_event(
+            request,
             action=AuditEvent.Action.DELETE,
             object_type=object_type,
             object_id=object_id,
             object_repr=object_repr,
-            ip_address=_request_ip(request),
-            user_agent=request.META.get("HTTP_USER_AGENT", "")[:500],
         )
+
+    def delete_queryset(self, request, queryset):
+        snapshots = [
+            (item._meta.label_lower, str(item.pk), str(item))
+            for item in queryset
+        ]
+        super().delete_queryset(request, queryset)
+        for object_type, object_id, object_repr in snapshots:
+            _create_audit_event(
+                request,
+                action=AuditEvent.Action.DELETE,
+                object_type=object_type,
+                object_id=object_id,
+                object_repr=object_repr,
+                changes={"bulk": True},
+            )
 
 
 class ServiceRequestAdminForm(forms.ModelForm):
@@ -545,7 +588,6 @@ class ServiceRequestAdmin(AuditAdminMixin, admin.ModelAdmin):
             return "Sin WhatsApp"
         digits = "".join(character for character in obj.whatsapp if character.isdigit())
         message = f"Hola {obj.name}, te contactamos de CW Reparaciones sobre la solicitud {obj.ticket_number}."
-        from urllib.parse import quote
         return format_html(
             '<a class="button" href="https://wa.me/{}?text={}" target="_blank" rel="noopener">Abrir conversación</a>',
             digits,
@@ -591,35 +633,46 @@ class ServiceRequestAdmin(AuditAdminMixin, admin.ModelAdmin):
 
     def save_model(self, request, obj, form, change):
         previous_assignee = None
-        if change:
-            previous_assignee = ServiceRequest.objects.filter(pk=obj.pk).values_list("assigned_technician_id", flat=True).first()
-        else:
-            obj.source = f"manual:{form.cleaned_data['manual_channel']}"
-        super().save_model(request, obj, form, change)
-        if not change:
-            channel_label = dict(ServiceRequestAdminForm.MANUAL_CHANNEL_CHOICES).get(
-                form.cleaned_data["manual_channel"],
-                form.cleaned_data["manual_channel"],
-            )
-            ServiceRequestEvent.objects.filter(
-                service_request=obj,
-                event_type=ServiceRequestEvent.EventType.CREATED,
-                actor__isnull=True,
-            ).update(
-                actor=request.user,
-                description=f"Solicitud manual registrada desde {channel_label.lower()}.",
-                metadata={"status": obj.status, "source": obj.source},
-            )
-        if previous_assignee != obj.assigned_technician_id:
-            ServiceRequestEvent.objects.create(
-                service_request=obj,
-                event_type=ServiceRequestEvent.EventType.ASSIGNED,
-                actor=request.user,
-                description=(
-                    f"Solicitud asignada a {obj.assigned_technician.get_username()}."
-                    if obj.assigned_technician else "Asignación retirada."
-                ),
-            )
+        obj._audit_actor = request.user
+        with transaction.atomic():
+            if change:
+                expected_version = form.cleaned_data.get("version_token")
+                updated = ServiceRequest.objects.filter(
+                    pk=obj.pk, version=expected_version
+                ).update(version=F("version") + 1)
+                if updated != 1:
+                    raise ValidationError(
+                        "Esta solicitud fue modificada por otra persona. Recarga la página antes de guardar."
+                    )
+                obj.version = expected_version + 1
+                obj._skip_version_bump = True
+                previous_assignee = ServiceRequest.objects.filter(pk=obj.pk).values_list("assigned_technician_id", flat=True).first()
+            else:
+                obj.source = f"manual:{form.cleaned_data['manual_channel']}"
+            super().save_model(request, obj, form, change)
+            if not change:
+                channel_label = dict(ServiceRequestAdminForm.MANUAL_CHANNEL_CHOICES).get(
+                    form.cleaned_data["manual_channel"],
+                    form.cleaned_data["manual_channel"],
+                )
+                ServiceRequestEvent.objects.filter(
+                    service_request=obj,
+                    event_type=ServiceRequestEvent.EventType.CREATED,
+                ).update(
+                    actor=request.user,
+                    description=f"Solicitud manual registrada desde {channel_label.lower()}.",
+                    metadata={"status": obj.status, "source": obj.source},
+                )
+            if previous_assignee != obj.assigned_technician_id:
+                ServiceRequestEvent.objects.create(
+                    service_request=obj,
+                    event_type=ServiceRequestEvent.EventType.ASSIGNED,
+                    actor=request.user,
+                    description=(
+                        f"Solicitud asignada a {obj.assigned_technician.get_username()}."
+                        if obj.assigned_technician else "Asignación retirada."
+                    ),
+                )
 
     def add_view(self, request, form_url="", extra_context=None):
         context = {
@@ -648,19 +701,42 @@ class ServiceRequestAdmin(AuditAdminMixin, admin.ModelAdmin):
     def save_formset(self, request, form, formset, change):
         instances = formset.save(commit=False)
         for instance in instances:
-            if isinstance(instance, ServiceRequestNote) and not instance.author_id:
-                instance.author = request.user
+            if isinstance(instance, ServiceRequestNote):
+                is_new = not instance.author_id
+                if is_new:
+                    instance.author = request.user
                 instance.save()
-                ServiceRequestEvent.objects.create(
-                    service_request=instance.service_request,
-                    event_type=ServiceRequestEvent.EventType.NOTE_ADDED,
-                    actor=request.user,
-                    description=f"Nota {instance.get_visibility_display().lower()} agregada.",
-                )
+                if is_new:
+                    ServiceRequestEvent.objects.create(
+                        service_request=instance.service_request,
+                        event_type=ServiceRequestEvent.EventType.NOTE_ADDED,
+                        actor=request.user,
+                        description=f"Nota {instance.get_visibility_display().lower()} agregada.",
+                    )
+                else:
+                    _create_audit_event(
+                        request,
+                        action=AuditEvent.Action.UPDATE,
+                        object_type=instance._meta.label_lower,
+                        object_id=str(instance.pk),
+                        object_repr=str(instance.service_request.ticket_number or instance.service_request_id),
+                        changes={"visibility": instance.visibility},
+                    )
             else:
                 instance.save()
         for deleted in formset.deleted_objects:
+            deleted_type = deleted._meta.label_lower
+            deleted_id = str(deleted.pk)
+            deleted_repr = str(deleted)
             deleted.delete()
+            _create_audit_event(
+                request,
+                action=AuditEvent.Action.DELETE,
+                object_type=deleted_type,
+                object_id=deleted_id,
+                object_repr=deleted_repr,
+                changes={"inline": True},
+            )
         formset.save_m2m()
 
     def has_export_permission(self, request):
@@ -674,6 +750,9 @@ class ServiceRequestAdmin(AuditAdminMixin, admin.ModelAdmin):
             queryset=queryset,
             file_format=file_format,
             parameters={"selection": "selected", "count": queryset.count()},
+            ip_address=_request_ip(request),
+            user_agent=request.META.get("HTTP_USER_AGENT", "")[:500],
+            request_id=getattr(request, "cw_request_id", None),
         )
         url = reverse("website:export_download", args=(record.token,))
         self.message_user(
@@ -703,6 +782,14 @@ class ServiceRequestAdmin(AuditAdminMixin, admin.ModelAdmin):
         count = 0
         for item in queryset.filter(is_deleted=False):
             item.move_to_trash()
+            _create_audit_event(
+                request,
+                action=AuditEvent.Action.DELETE,
+                object_type=item._meta.label_lower,
+                object_id=str(item.pk),
+                object_repr=str(item),
+                changes={"soft_delete": True, "bulk": True},
+            )
             count += 1
         self.message_user(request, f"{count} solicitudes movidas a la papelera.")
 
@@ -719,23 +806,32 @@ class ServiceRequestAdmin(AuditAdminMixin, admin.ModelAdmin):
                 actor=request.user,
                 description="Solicitud restaurada desde la papelera.",
             )
+            _create_audit_event(
+                request,
+                action=AuditEvent.Action.RESTORE,
+                object_type=item._meta.label_lower,
+                object_id=str(item.pk),
+                object_repr=str(item),
+                changes={"soft_delete": False, "bulk": True},
+            )
             count += 1
         self.message_user(request, f"{count} solicitudes restauradas.")
 
     def delete_model(self, request, obj):
+        if obj.is_deleted:
+            return
         obj.move_to_trash()
-        AuditEvent.objects.create(
-            actor=request.user,
+        _create_audit_event(
+            request,
             action=AuditEvent.Action.DELETE,
             object_type=obj._meta.label_lower,
             object_id=str(obj.pk),
-            object_repr=str(obj)[:255],
+            object_repr=str(obj),
             changes={"soft_delete": True},
-            ip_address=_request_ip(request),
         )
 
     def delete_queryset(self, request, queryset):
-        for item in queryset:
+        for item in queryset.filter(is_deleted=False):
             self.delete_model(request, item)
 
     def has_add_permission(self, request) -> bool:
@@ -769,7 +865,18 @@ class CustomerAdmin(AuditAdminMixin, admin.ModelAdmin):
     list_per_page = 40
 
     def get_queryset(self, request):
-        return super().get_queryset(request).annotate(_request_count=Count("service_requests"))
+        queryset = super().get_queryset(request).annotate(_request_count=Count("service_requests"))
+        profile = getattr(request.user, "cw_profile", None)
+        if profile and profile.role == UserProfile.Role.TECHNICIAN:
+            return queryset.filter(service_requests__assigned_technician=request.user).distinct()
+        return queryset
+
+    def has_view_permission(self, request, obj=None):
+        allowed = super().has_view_permission(request, obj)
+        profile = getattr(request.user, "cw_profile", None)
+        if allowed and obj and profile and profile.role == UserProfile.Role.TECHNICIAN:
+            return obj.service_requests.filter(assigned_technician=request.user).exists()
+        return allowed
 
     @admin.display(description="Solicitudes", ordering="_request_count")
     def request_count(self, obj):
@@ -884,6 +991,15 @@ class UserProfileAdmin(AuditAdminMixin, admin.ModelAdmin):
     search_fields = ("user__username", "user__first_name", "user__last_name", "user__email", "phone")
     autocomplete_fields = ("user",)
 
+    def has_add_permission(self, request):
+        return _is_owner_or_superuser(request.user) and super().has_add_permission(request)
+
+    def has_change_permission(self, request, obj=None):
+        return _is_owner_or_superuser(request.user) and super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        return _is_owner_or_superuser(request.user) and super().has_delete_permission(request, obj)
+
 
 @admin.register(SavedFilter)
 class SavedFilterAdmin(AuditAdminMixin, admin.ModelAdmin):
@@ -913,7 +1029,7 @@ class UserProfileInline(admin.StackedInline):
     extra = 0
 
 
-class CWUserAdmin(UserAdmin):
+class CWUserAdmin(AuditAdminMixin, UserAdmin):
     inlines = (UserProfileInline,)
     list_display = (*UserAdmin.list_display, "cw_role")
 
@@ -922,7 +1038,55 @@ class CWUserAdmin(UserAdmin):
         profile = getattr(obj, "cw_profile", None)
         return profile.get_role_display() if profile else "Sin perfil"
 
+    def _is_protected_account(self, obj) -> bool:
+        if obj is None:
+            return False
+        if obj.is_superuser:
+            return True
+        profile = getattr(obj, "cw_profile", None)
+        return bool(profile and profile.role == UserProfile.Role.OWNER)
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = list(super().get_readonly_fields(request, obj))
+        if not _is_owner_or_superuser(request.user):
+            readonly.extend(("is_superuser", "user_permissions", "groups"))
+        return tuple(dict.fromkeys(readonly))
+
+    def has_change_permission(self, request, obj=None):
+        allowed = super().has_change_permission(request, obj)
+        if not allowed:
+            return False
+        if obj is not None and self._is_protected_account(obj) and not _is_owner_or_superuser(request.user):
+            return False
+        return True
+
+    def has_delete_permission(self, request, obj=None):
+        allowed = super().has_delete_permission(request, obj)
+        if not allowed:
+            return False
+        if obj is not None and self._is_protected_account(obj) and not _is_owner_or_superuser(request.user):
+            return False
+        return True
+
+    def get_inline_instances(self, request, obj=None):
+        if not _is_owner_or_superuser(request.user):
+            return []
+        return super().get_inline_instances(request, obj)
+
+    def user_change_password(self, request, id, form_url=""):
+        target_user = self.get_object(request, id)
+        if target_user is not None and self._is_protected_account(target_user) and not _is_owner_or_superuser(request.user):
+            raise PermissionDenied("Solo un Owner puede cambiar la contraseña de una cuenta Owner o superusuario.")
+        return super().user_change_password(request, id, form_url=form_url)
+
     def save_model(self, request, obj, form, change):
+        if not _is_owner_or_superuser(request.user):
+            if obj.is_superuser:
+                raise PermissionDenied("Solo un Owner puede asignar privilegios de superusuario.")
+            if change and obj.pk:
+                previous = User.objects.filter(pk=obj.pk).first()
+                if previous and self._is_protected_account(previous):
+                    raise PermissionDenied("Solo un Owner puede modificar cuentas Owner o superusuario.")
         if change and not obj.is_active:
             profile = getattr(obj, "cw_profile", None)
             if profile and profile.role == UserProfile.Role.OWNER:

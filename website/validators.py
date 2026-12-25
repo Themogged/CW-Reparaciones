@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import BinaryIO
 
 from django.core.exceptions import ValidationError
-from PIL import Image, UnidentifiedImageError
+from django.core.files.uploadedfile import SimpleUploadedFile
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 
 MEBIBYTE = 1024 * 1024
@@ -16,6 +17,7 @@ MAX_VIDEO_SIZE = 20 * MEBIBYTE
 MAX_PUBLIC_VIDEO_SIZE = 30 * MEBIBYTE
 MAX_PRIVATE_VIDEO_SIZE = 250 * MEBIBYTE
 MAX_IMAGE_PIXELS = 40_000_000
+MAX_MP4_BOXES = 4_096
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 VIDEO_EXTENSIONS = {".mp4"}
@@ -140,9 +142,16 @@ def _validate_decodable_image(uploaded_file: BinaryIO, expected_kind: str) -> No
 def _validate_mp4_structure(uploaded_file: BinaryIO, size: int) -> None:
     original_position = uploaded_file.tell()
     offset = 0
+    box_count = 0
     boxes: set[bytes] = set()
     try:
         while offset + 8 <= size:
+            box_count += 1
+            if box_count > MAX_MP4_BOXES:
+                raise ValidationError(
+                    "El video MP4 contiene una estructura excesivamente fragmentada.",
+                    code="invalid_video_structure",
+                )
             uploaded_file.seek(offset)
             header = uploaded_file.read(16)
             if len(header) < 8:
@@ -258,3 +267,44 @@ def validate_private_original_video(uploaded_file: BinaryIO) -> None:
     if Path(getattr(uploaded_file, "name", "")).suffix.lower() != ".mp4":
         raise ValidationError("Usa un video MP4.", code="invalid_video_extension")
     _validate_upload(uploaded_file, allow_video=True, video_size_limit=MAX_PRIVATE_VIDEO_SIZE)
+
+
+def sanitize_image_metadata(uploaded_file):
+    """Re-codifica imágenes JPEG/PNG/WebP eliminando metadatos EXIF/GPS."""
+    if not uploaded_file:
+        return uploaded_file
+    extension = Path(getattr(uploaded_file, "name", "")).suffix.lower()
+    if extension not in IMAGE_EXTENSIONS:
+        return uploaded_file
+    expected_kind = KIND_BY_EXTENSION[extension]
+    format_map = {
+        "jpeg": ("JPEG", "image/jpeg", ".jpg"),
+        "png": ("PNG", "image/png", ".png"),
+        "webp": ("WEBP", "image/webp", ".webp"),
+    }
+    save_format, content_type, normalized_ext = format_map[expected_kind]
+    original_position = uploaded_file.tell()
+    try:
+        uploaded_file.seek(0)
+        payload = uploaded_file.read(MAX_IMAGE_SIZE + 1)
+    finally:
+        uploaded_file.seek(original_position)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with Image.open(io.BytesIO(payload)) as image:
+            transposed = ImageOps.exif_transpose(image)
+            output = io.BytesIO()
+            save_kwargs = {"format": save_format}
+            if save_format == "JPEG":
+                if transposed.mode not in ("RGB", "L"):
+                    transposed = transposed.convert("RGB")
+                save_kwargs["quality"] = 88
+                save_kwargs["optimize"] = True
+            elif save_format == "WEBP":
+                save_kwargs["quality"] = 88
+            transposed.save(output, **save_kwargs)
+            cleaned_bytes = output.getvalue()
+
+    stem = Path(getattr(uploaded_file, "name", "adjunto")).stem or "adjunto"
+    return SimpleUploadedFile(f"{stem}{normalized_ext}", cleaned_bytes, content_type=content_type)

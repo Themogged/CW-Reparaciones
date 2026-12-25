@@ -18,7 +18,7 @@
   "name": "Servicio técnico para {{ service.name|escapejs }}",
   "serviceType": "Revisión y reparación de {{ service.name|escapejs }}",
   "url": "{{ canonical_url|escapejs }}",
-  "provider": {"@type": "LocalBusiness", "name": "CW Reparaciones", "telephone": "+573175040053"},
+  "provider": {"@type": "LocalBusiness", "name": "{{ site_settings.brand_name|default:'CW Reparaciones'|escapejs }}"{% if site_settings.phone %}, "telephone": "{{ site_settings.phone|escapejs }}"{% endif %}},
   "areaServed": [{"@type": "Place", "name": "Área Metropolitana"}]
 }
 </script>

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import random
 from dataclasses import dataclass
 from datetime import timedelta
 
@@ -106,10 +107,12 @@ def consume_rate_limit(
                 count = bucket.count
                 expires_at = bucket.expires_at
 
-        # La tabla conserva una sola fila por identidad y elimina ventanas viejas.
-        SecurityRateLimitBucket.objects.filter(expires_at__lte=now).exclude(
-            pk=key
-        ).delete()
+        # Podado probabilístico para evitar contención de escritura en SQLite
+        # bajo ráfagas concurrentes; cleanup_cw_private_files realiza limpieza total.
+        if random.randint(1, 20) == 1:
+            SecurityRateLimitBucket.objects.filter(expires_at__lte=now).exclude(
+                pk=key
+            ).delete()
 
     retry_after = max(1, math.ceil((expires_at - now).total_seconds()))
     return RateLimitResult(

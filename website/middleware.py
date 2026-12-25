@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import unicodedata
+import uuid
 
 from django.conf import settings
 from django.http import HttpRequest, HttpResponse
@@ -73,7 +74,10 @@ class SecurityHeadersMiddleware:
         self.get_response = get_response
 
     def __call__(self, request: HttpRequest) -> HttpResponse:
+        request_id = uuid.uuid4()
+        request.cw_request_id = request_id
         response = self.get_response(request)
+        response.headers.setdefault("X-Request-ID", str(request_id))
         response.headers.setdefault("Permissions-Policy", self.permissions_policy)
         response.headers.setdefault("Cross-Origin-Resource-Policy", "same-origin")
         response.headers.setdefault("Origin-Agent-Cluster", "?1")
