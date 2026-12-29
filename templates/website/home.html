@@ -30,6 +30,7 @@
 
 {% block content %}
 <section class="cw-hero" aria-labelledby="hero-title">
+  <canvas class="cw-cinematic-scene" data-cw-cinematic aria-hidden="true"></canvas>
   <div class="container cw-hero-layout">
     <div class="cw-hero-copy">
       <p class="cw-overline">CW Reparaciones <span>·</span> Servicios Técnicos</p>
@@ -180,4 +181,8 @@
     </div>
   </div>
 </section>
+{% endblock %}
+
+{% block extra_js %}
+<script defer src="{% static 'website/js/cw-cinematic.js' %}?v=20261101-v1"></script>
 {% endblock %}

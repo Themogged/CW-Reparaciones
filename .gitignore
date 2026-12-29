@@ -45,5 +45,5 @@ media_work/
 Thumbs.db
 
 # Browser test artifacts
-output/playwright/
-output/pdf/
+output/
+dist/
